@@ -8,6 +8,7 @@ const { createUsersRouter } = require("./users");
 const { createAnalyticsRouter } = require("./analytics");
 const { createAdministratorsRouter } = require("./administrators");
 const { createNotificationsRouter } = require("./notifications");
+const { createHunterEventsRouter } = require("./hunterEvents");
 
 function createRoutes(deps) {
   const root = express.Router();
@@ -17,6 +18,9 @@ function createRoutes(deps) {
 
   // Auth
   root.use("/api/auth", createAuthRouter(deps));
+
+  // Rust shared hunter callbacks (shared-secret protected, not admin login)
+  root.use("/api/internal/hunter-events", createHunterEventsRouter(deps));
 
   // Protected APIs
   root.use("/api", deps.requireAuthMiddleware);

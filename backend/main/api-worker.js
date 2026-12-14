@@ -58,6 +58,8 @@ const {
   clearPortalSession,
   seedPortalSessionStorage,
   createLoginAutoSubmitter,
+  normalizeBearer,
+  restoreBrowserAuthToken,
 } = require("../src/services/visaApi");
 
 const CONFIG = {
@@ -154,6 +156,12 @@ const CONFIG = {
   // Reuse a still-valid portal session saved by an earlier run.
   RESTORE_SESSION: process.env.VISA_RESTORE_SESSION !== "0",
   RESTORE_CHECK_MS: 5000,
+  // Hand the signed-in session to the Rust shared hunter instead of scanning
+  // from this worker. Falls back to this worker's own scan loop when the
+  // hunter cannot be reached.
+  SHARED_HUNTER: ["1", "true", "yes", "on"].includes(
+    String(process.env.VISA_SHARED_HUNTER || "").trim().toLowerCase(),
+  ),
 };
 
 // Hot-path reads fail fast: the next scheduled scan is the retry.
@@ -1199,6 +1207,277 @@ async function validateQueuedAuthentication(client, isExpired = tokenExpiresSoon
   }
 }
 
+// ---------------------------------------------------------------------------
+// Shared hunter mode (VISA_SHARED_HUNTER=1)
+//
+// The Rust hunter scans once for every signed-in user. This worker keeps the
+// browser, sign-in, token refresh and hourly window, registers its session
+// with the hunter, and answers the hunter's events: rotated tokens, requests
+// to sign in again, and the final booking request for this user, which is
+// still sent from this worker's signed-in browser page.
+// ---------------------------------------------------------------------------
+
+const EXACT_FALLBACKS = new Set(["EXACT_ONLY", "NEXT_AVAILABLE", "NOTIFY_ONLY", "EARLIEST_ACCEPTABLE"]);
+
+function createHunterInbox(channel = process) {
+  const queue = [];
+  let waiter = null;
+  const onMessage = (message) => {
+    if (message?.type !== "hunter_event" || !message.event) return;
+    if (waiter) {
+      const deliver = waiter;
+      waiter = null;
+      deliver(message.event);
+    } else {
+      queue.push(message.event);
+    }
+  };
+  channel.on("message", onMessage);
+  return {
+    next(timeoutMs) {
+      if (queue.length) return Promise.resolve(queue.shift());
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          waiter = null;
+          resolve(null);
+        }, Math.max(0, timeoutMs));
+        waiter = (event) => {
+          clearTimeout(timer);
+          resolve(event);
+        };
+      });
+    },
+    close() {
+      channel.removeListener("message", onMessage);
+    },
+  };
+}
+
+let hunterRequestSeq = 0;
+function requestHunterRegistration(registration, { channel = process, timeoutMs = 10_000 } = {}) {
+  return new Promise((resolve) => {
+    if (typeof channel.send !== "function") {
+      resolve({ ok: false, error: "no parent process" });
+      return;
+    }
+    const requestId = ++hunterRequestSeq;
+    let timer = null;
+    const onMessage = (message) => {
+      if (message?.type !== "hunter_register_result" || message.requestId !== requestId) return;
+      cleanup();
+      resolve(message);
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      channel.removeListener("message", onMessage);
+    };
+    timer = setTimeout(() => {
+      cleanup();
+      resolve({ ok: false, error: "registration timed out" });
+    }, timeoutMs);
+    channel.on("message", onMessage);
+    try {
+      channel.send({ type: "hunter_register", requestId, registration });
+    } catch {
+      cleanup();
+      resolve({ ok: false, error: "parent unreachable" });
+    }
+  });
+}
+
+function hunterRegistrationKey(auth = {}) {
+  return [
+    normalizeBearer(auth.platformAuthToken || auth.authorizationHeader),
+    auth.refreshToken || "",
+    auth.csrfToken || "",
+  ].join("|");
+}
+
+async function buildHunterRegistration({ client, resolvedContext }) {
+  const auth = client.auth || {};
+  const cookies = client.context
+    ? await client.context.cookies(getBaseUrl()).catch(() => [])
+    : [];
+  const window = getDatePreferencesSnapshot();
+  const expiry = Date.parse(auth.tokenExpiresAt || "");
+  const fallback = String(CONFIG.EXACT_DATE_FALLBACK || "").toUpperCase();
+  const proxyDisabled = String(process.env.VISA_PROXY_MODE || "").trim().toLowerCase() === "direct";
+  return {
+    baseUrl: getBaseUrl(),
+    proxyUrl: proxyDisabled ? null : normalizeProxyUrl(CONFIG.PROXY_URL) || null,
+    mode: CONFIG.RESCHEDULE ? "reschedule" : "pending",
+    auth: {
+      authorization: normalizeBearer(auth.platformAuthToken || auth.authorizationHeader),
+      refreshToken: auth.refreshToken || null,
+      csrfToken: auth.csrfToken || null,
+      correlationKey: auth.correlationKey || null,
+      languageId: auth.languageId || null,
+      userAgent: auth.userAgent || null,
+      referer: auth.referer || null,
+      cookie: cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; ") || null,
+      tokenExpiresAt: Number.isFinite(expiry) ? expiry : null,
+    },
+    availability: resolvedContext.availability,
+    appointment: resolvedContext.appointment,
+    preferences: {
+      minDate: window.minDate || null,
+      maxDate: window.maxDate || null,
+      exactDate: parseIsoDateOnly(CONFIG.EXACT_DATE) || null,
+      exactDateFallback: EXACT_FALLBACKS.has(fallback) ? fallback : "EXACT_ONLY",
+      allowSameDateReschedule: CONFIG.ALLOW_SAME_DATE_RESCHEDULE,
+    },
+  };
+}
+
+async function applyHunterAuthRotation(client, rotation = {}) {
+  if (rotation.authorization) {
+    const bearer = normalizeBearer(rotation.authorization);
+    client.auth.authorizationHeader = bearer;
+    client.auth.platformAuthToken = bearer.replace(/^Bearer\s+/i, "");
+  }
+  if (Number.isFinite(rotation.tokenExpiresAt)) {
+    client.auth.tokenExpiresAt = new Date(rotation.tokenExpiresAt).toISOString();
+  }
+  if (rotation.refreshToken) client.auth.refreshToken = rotation.refreshToken;
+  if (rotation.csrfToken) client.auth.csrfToken = rotation.csrfToken;
+  if (client.page && rotation.authorization) {
+    await restoreBrowserAuthToken(client.page, client.auth).catch(() => {});
+  }
+}
+
+function announceSelection(date, appointmentTime) {
+  if (date) status("DATE_SELECTED", date);
+  if (appointmentTime) status("SLOT_SELECTED", `Time slot selected: ${appointmentTime}`);
+}
+
+// Runs this user's final booking for the hunter and returns the reply sent
+// back to it. Throws after replying when the worker must leave the loop.
+async function answerHunterBookRequest({ client, resolvedContext, event }) {
+  const reply = (result) =>
+    sendWorkerMessage({ type: "hunter_book_result", requestId: event.requestId, result });
+  const selectedDate = parseIsoDateOnly(event.selectedDate);
+  const selectedSlot = event.selectedSlot;
+  if (!selectedDate || !selectedSlot?.slotId || !resolvedContext) {
+    reply({ outcome: "failed", message: "Booking request is missing its date, slot or context" });
+    return false;
+  }
+  announceSelection(selectedDate, formatAppointmentTime(selectedSlot.startTime));
+  try {
+    const verified = await submitAndVerify({
+      client,
+      context: resolvedContext,
+      selectedDate,
+      selectedSlot,
+    });
+    reply({ outcome: "confirmed", appointment: redact(verified.appointment) });
+    status("COMPLETED", "API booking verified successfully (shared hunter)");
+    return true;
+  } catch (error) {
+    if (error instanceof VisaSlotConflictError) {
+      reply({ outcome: "conflict" });
+      status("SLOT_CONFLICT", "Slot was taken; the shared hunter keeps scanning");
+      return false;
+    }
+    if (error instanceof VisaApiUnauthorizedError) {
+      reply({ outcome: "unauthorized" });
+      throw error;
+    }
+    if (error instanceof VisaBookingVerificationError) {
+      reply({ outcome: "manual", message: formatApiError(error) });
+      throw error;
+    }
+    // Hunt window closing or a payload problem: the final request was not sent.
+    reply({ outcome: "failed", message: formatApiError(error) });
+    if (error instanceof HuntWindowExpiredError) throw error;
+    status("SHARED_BOOKING_FAILED", formatApiError(error));
+    return false;
+  }
+}
+
+// Handles one hunter event. Returns true when this user's booking completed.
+async function handleSharedHunterEvent({ client, resolvedContext, event, shared }) {
+  switch (event.type) {
+    case "BOOK_REQUEST":
+      return answerHunterBookRequest({ client, resolvedContext, event });
+    case "SCAN_HEARTBEAT":
+      status(
+        "AVAILABILITY_SCAN_HEARTBEAT",
+        `shared scans=${event.scans} avgLatencyMs=${event.averageLatencyMs} firstAvailable=${event.firstAvailable || "none"} throttle=${event.throttle} rateLimited=${event.rateLimited} failures=${event.failures} conflicts=${event.conflicts} users=${Array.isArray(event.sessions) ? event.sessions.length : 0}`,
+      );
+      return false;
+    case "AUTH_UPDATED":
+      await applyHunterAuthRotation(client, event.auth);
+      shared.registeredKey = hunterRegistrationKey(client.auth);
+      persistPortalSession(client.page, client.auth);
+      return false;
+    case "BOOKING_SUBMITTED":
+      announceSelection(event.selectedDate, event.appointmentTime);
+      status("SUBMITTING_BOOKING", `Shared hunter booking ${event.selectedDate} ${event.appointmentTime} (attempt ${event.attempt}, via ${event.via})`);
+      return false;
+    case "BOOKING_CONFIRMED":
+      // Direct mode: Rust submitted and verified the booking.
+      announceSelection(event.selectedDate, event.appointmentTime);
+      status("COMPLETED", "API booking verified successfully (shared hunter)");
+      return true;
+    case "BOOKING_CONFLICT":
+      status("SLOT_CONFLICT", `Slot ${event.selectedDate} ${event.appointmentTime} was taken`);
+      return false;
+    case "BOOKING_FAILED":
+      status("SHARED_BOOKING_FAILED", event.reason || "Booking was not sent");
+      return false;
+    case "DRY_RUN_BOOKING":
+      status(
+        "DRY_RUN_BOOKING",
+        `Dry run: would book ${event.selectedDate} ${event.appointmentTime} (slot ${event.slotId}); nothing was submitted`,
+      );
+      log("info", `Dry-run payload: ${JSON.stringify(redact(event.payload))}`);
+      return false;
+    case "REAUTH_REQUIRED":
+      shared.registeredKey = null;
+      throw new VisaApiUnauthorizedError(`Shared hunter needs a fresh sign-in (${event.reason || "401"})`);
+    case "BLOCKED":
+      throw new VisaApiForbiddenError("Shared hunter: Visa API returned forbidden");
+    case "MANUAL_VERIFICATION":
+      throw new VisaBookingVerificationError(
+        `Shared hunter could not confirm the booking: ${event.reason || "unknown outcome"}`,
+      );
+    default:
+      return false;
+  }
+}
+
+// One step of the worker loop in shared mode. Returns true when booked.
+async function runSharedHunterStep({ client, resolvedContext, huntWindow, shared }) {
+  const key = hunterRegistrationKey(client.auth);
+  if (shared.registeredKey !== key) {
+    const registration = await buildHunterRegistration({ client, resolvedContext });
+    const reply = await requestHunterRegistration(registration);
+    if (!reply?.ok) {
+      shared.active = false;
+      status(
+        "SHARED_HUNTER_UNAVAILABLE",
+        `${reply?.error || "registration failed"}; this worker scans on its own until the next sign-in`,
+      );
+      return false;
+    }
+    if (!shared.registeredKey) {
+      status("HUNTING_SHARED", "Registered with the shared hunter; scanning together with other signed-in users");
+    } else {
+      log("info", "Shared hunter credentials refreshed");
+    }
+    shared.registeredKey = key;
+  }
+  const event = await shared.inbox.next(Math.min(5000, Math.max(0, huntWindow.remaining())));
+  if (!event) return false;
+  return handleSharedHunterEvent({ client, resolvedContext, event, shared });
+}
+
+function leaveSharedHunter(shared) {
+  if (shared.registeredKey) sendWorkerMessage({ type: "hunter_unregister" });
+  shared.registeredKey = null;
+  shared.active = CONFIG.SHARED_HUNTER;
+}
+
 async function main() {
   status("START", "Launching API booking worker");
 
@@ -1229,6 +1508,11 @@ async function main() {
 
   let client = null;
   let completionReported = false;
+  const shared = {
+    active: CONFIG.SHARED_HUNTER,
+    registeredKey: null,
+    inbox: CONFIG.SHARED_HUNTER ? createHunterInbox() : null,
+  };
   let resolvedContext = null;
   let bootstrapCache = {
     user: null,
@@ -1313,6 +1597,7 @@ async function main() {
       if (huntWindow.expired()) {
         // Drain the old scan/refresh/save before clearing authentication. No
         // final mutation is ever interrupted by this transition.
+        leaveSharedHunter(shared);
         sendWorkerMessage({ type: "hunt_slot_released", requestId: ++renewalId });
         status("WAITING_FOR_HOURLY_SIGN_IN", "Hunting paused after one hour. Complete CAPTCHA and press Sign In to continue");
         await refreshTokenInBackground.drain();
@@ -1359,6 +1644,16 @@ async function main() {
             bootstrapCache,
           });
           status("HUNTING", "Appointment context ready; scanning availability");
+        }
+
+        if (shared.active) {
+          completionReported = await runSharedHunterStep({
+            client,
+            resolvedContext,
+            huntWindow,
+            shared,
+          });
+          continue;
         }
 
         await runApiHuntCycle({
@@ -1451,6 +1746,7 @@ async function main() {
           client.auth = auth;
           persistPortalSession(page, auth);
           resolvedContext = null;
+          shared.registeredKey = null;
           bootstrapCache = {
             user: null,
             history: null,
@@ -1493,6 +1789,7 @@ async function main() {
     process.removeListener("SIGINT", shutdown);
     process.removeListener("disconnect", shutdown);
     process.removeListener("message", onControl);
+    shared.inbox?.close();
     if (context) await context.close().catch(() => {});
     if (browser) await browser.close().catch(() => {});
   }
@@ -1524,4 +1821,9 @@ module.exports = {
   runApiHuntCycle,
   start,
   submitAndVerify,
+  createHunterInbox,
+  requestHunterRegistration,
+  hunterRegistrationKey,
+  handleSharedHunterEvent,
+  applyHunterAuthRotation,
 };

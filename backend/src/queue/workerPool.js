@@ -10,6 +10,10 @@ const {
   isSecretConfigured,
 } = require("../security/passwordCrypto");
 const { Proxy11Rotator } = require("./proxy11Rotator");
+const {
+  SharedHunterClient,
+  readSharedHunterConfig,
+} = require("../services/sharedHunterClient");
 
 function nowIso() {
   return new Date().toISOString();
@@ -331,6 +335,8 @@ class WorkerPool {
     proxyHealthCheck = checkProxyHealth,
     forkWorker = fork,
     monitorOptions = {},
+    sharedHunter,
+    hunterBookingTimeoutMs = Number(process.env.HUNTER_WORKER_BOOKING_TIMEOUT_MS) || 110_000,
   }) {
     this.store = store;
     this.proxyMode = String(proxyMode).trim().toLowerCase();
@@ -340,6 +346,20 @@ class WorkerPool {
     this.proxyHealthCheck = proxyHealthCheck;
     this.forkWorker = forkWorker;
     this.loginRotations = new Map();
+    // Rust shared hunter (VISA_SHARED_HUNTER=1). Workers register their
+    // signed-in sessions through this pool; null keeps per-worker scanning.
+    const hunterConfig = readSharedHunterConfig();
+    this.sharedHunter =
+      sharedHunter !== undefined
+        ? sharedHunter
+        : hunterConfig.enabled
+          ? new SharedHunterClient(hunterConfig)
+          : null;
+    this.hunterRegistered = new Set();
+    /** @type {Map<string, {sessionId: string, resolve: Function, timer: NodeJS.Timeout}>} */
+    this.hunterBookings = new Map();
+    this.hunterBookingSeq = 0;
+    this.hunterBookingTimeoutMs = hunterBookingTimeoutMs;
     this.recoveryProxyReservations = new Set();
     // Allow disabling worker execution entirely by setting MAX_CONCURRENT=0.
     this.maxConcurrent = Math.max(0, Number(maxConcurrent ?? 1));
@@ -722,6 +742,122 @@ class WorkerPool {
     }
   }
 
+  _handleHunterMessage(sessionId, child, msg) {
+    if (this.active.get(sessionId) !== child) return;
+    if (msg.type === "hunter_register") {
+      const reply = (result) => {
+        try {
+          child.send({ type: "hunter_register_result", requestId: msg.requestId, ...result }, () => {});
+        } catch {
+          // worker gone
+        }
+      };
+      if (!this.sharedHunter) {
+        reply({ ok: false, error: "shared hunter is disabled on this backend" });
+        return;
+      }
+      if (this.stopping.has(sessionId)) {
+        reply({ ok: false, error: "session is stopping" });
+        return;
+      }
+      this.sharedHunter
+        .register(sessionId, msg.registration || {})
+        .then((result) => {
+          if (this.active.get(sessionId) !== child) {
+            void this.sharedHunter.unregister(sessionId).catch(() => {});
+            return;
+          }
+          this.hunterRegistered.add(sessionId);
+          reply({ ok: true, state: result?.state || null });
+        })
+        .catch((error) => {
+          this.store.appendLog(sessionId, "warn", `Shared hunter registration failed: ${String(error?.message || error)}`);
+          reply({ ok: false, error: "shared hunter unreachable" });
+        });
+      return;
+    }
+    if (msg.type === "hunter_unregister") {
+      this._unregisterFromHunter(sessionId);
+      return;
+    }
+    if (msg.type === "hunter_book_result") {
+      const pending = this.hunterBookings.get(msg.requestId);
+      if (!pending || pending.sessionId !== sessionId) return;
+      this.hunterBookings.delete(msg.requestId);
+      clearTimeout(pending.timer);
+      pending.resolve(msg.result || { outcome: "manual", message: "empty worker reply" });
+    }
+  }
+
+  _unregisterFromHunter(sessionId) {
+    if (!this.hunterRegistered.delete(sessionId) || !this.sharedHunter) return;
+    void this.sharedHunter.unregister(sessionId).catch((error) => {
+      this.store.appendLog(sessionId, "warn", `Shared hunter unregister failed: ${String(error?.message || error)}`);
+    });
+  }
+
+  // Settles bookings that were handed to a worker which has now gone away.
+  _settleHunterBookings(sessionId, result) {
+    for (const [requestId, pending] of this.hunterBookings) {
+      if (pending.sessionId !== sessionId) continue;
+      this.hunterBookings.delete(requestId);
+      clearTimeout(pending.timer);
+      pending.resolve(result);
+    }
+  }
+
+  // The hunter found a slot for this user: ask the user's own worker to send
+  // the final booking from its signed-in browser, and wait for the outcome.
+  requestHunterBooking(event) {
+    const sessionId = String(event?.sessionId || "");
+    const child = this.active.get(sessionId);
+    if (!child || this.stopping.has(sessionId) || !this.hunterRegistered.has(sessionId)) {
+      return Promise.resolve({ body: { outcome: "failed", message: "worker is not running" } });
+    }
+    const requestId = `hb-${++this.hunterBookingSeq}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.hunterBookings.delete(requestId);
+        // The worker may already have sent the request; never replay it.
+        resolve({ outcome: "manual", message: "worker did not report the booking outcome in time" });
+      }, this.hunterBookingTimeoutMs);
+      this.hunterBookings.set(requestId, { sessionId, resolve, timer });
+      try {
+        child.send({ type: "hunter_event", event: { ...event, requestId } }, (error) => {
+          if (!error) return;
+          this.hunterBookings.delete(requestId);
+          clearTimeout(timer);
+          resolve({ outcome: "failed", message: "could not reach the worker" });
+        });
+      } catch {
+        this.hunterBookings.delete(requestId);
+        clearTimeout(timer);
+        resolve({ outcome: "failed", message: "could not reach the worker" });
+      }
+    }).then((body) => ({ body }));
+  }
+
+  // Delivers a hunter event to the worker(s) it concerns. Returns the number
+  // of workers reached.
+  handleHunterEvent(event) {
+    const targets =
+      event.type === "SCAN_HEARTBEAT"
+        ? (Array.isArray(event.sessions) ? event.sessions : []).map((s) => s?.sessionId)
+        : [event.sessionId];
+    let delivered = 0;
+    for (const sessionId of targets) {
+      const child = this.active.get(String(sessionId || ""));
+      if (!child || this.stopping.has(sessionId) || !this.hunterRegistered.has(sessionId)) continue;
+      try {
+        child.send({ type: "hunter_event", event }, () => {});
+        delivered += 1;
+      } catch {
+        // worker gone
+      }
+    }
+    return delivered;
+  }
+
   async _startSession(sessionId) {
     this.monitor.update(sessionId, "STARTING");
     const session = this.store.getSession(sessionId);
@@ -1076,6 +1212,10 @@ class WorkerPool {
         this._handleHuntControl(sessionId, child, msg);
         return;
       }
+      if (msg.type === "hunter_register" || msg.type === "hunter_unregister" || msg.type === "hunter_book_result") {
+        this._handleHunterMessage(sessionId, child, msg);
+        return;
+      }
       if (this.stopping.has(sessionId)) return;
       if (msg.type === "status" && msg.state === "PAUSED" && this.store.getSession(sessionId)?.status === "COMPLETED") return;
       if (msg.type === "status") {
@@ -1244,6 +1384,11 @@ class WorkerPool {
 
     child.on("exit", (code, signal) => {
       const wasStopped = this.stopping.has(sessionId);
+      this._unregisterFromHunter(sessionId);
+      this._settleHunterBookings(sessionId, {
+        outcome: "manual",
+        message: "worker exited before reporting the booking outcome",
+      });
       this.monitor.remove(sessionId);
       this.active.delete(sessionId);
       this.loginRotations.delete(sessionId);

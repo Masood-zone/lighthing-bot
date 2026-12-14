@@ -16,8 +16,8 @@
 | First availability  | POST   | `/visaadministrationapi/v1/modifyslot/getFirstAvailableMonth`          | Return the first month containing availability.                                                                                                         |
 | Date availability   | POST   | `/visaadministrationapi/v1/modifyslot/getSlotDates`                    | Return available dates inside the selected month/range.                                                                                                 |
 | Time availability   | POST   | `/visaadministrationapi/v1/modifyslot/getSlotTime`                     | Return slot records for a selected date.                                                                                                                |
-| Pending booking     | POST   | `/visaappointmentapi/appointments/schedule/group`                      | Schedule a new/pending appointment.                                                                                                                     |
-| Reschedule          | PUT    | `/visaappointmentapi/appointments/schedule/group`                      | Replace an existing scheduled appointment.                                                                                                              |
+| Pending booking     | PUT    | `/visaappointmentapi/appointments/schedule/group`                      | Schedule a new/pending appointment.                                                                                                                     |
+| Reschedule          | PUT    | `/visaappointmentapi/appointments/reschedule`                          | Replace an existing scheduled appointment.                                                                                                              |
 
 The following endpoints are not called directly by the API worker because their
 output is not required for the active booking path:
@@ -80,7 +80,7 @@ The final POST/PUT sends one appointment object:
 7. First month → dates → times are queried in order.
 8. The earliest date allowed by administrator preferences and earliest usable
    time are selected.
-9. Pending uses POST; reschedule uses PUT.
+9. Pending uses PUT `schedule/group`; reschedule uses PUT `appointments/reschedule`.
 10. The worker emits `COMPLETED` only when the returned appointment matches the
     submitted applicant, application, appointment, date, time, slot, and
     `SCHEDULED` status.
@@ -138,6 +138,59 @@ Backoff: network errors and 5xx wait 1, 2, 4, 8, then 15 s. A 429 honors
 The final booking request is still sent once per slot and never replayed.
 Set `VISA_PERF_TRACE=1` to log per-step timings, including
 `availability_seen_to_booking_sent`.
+
+## Shared hunter (Rust, `VISA_SHARED_HUNTER=1`)
+
+Without the shared hunter, every signed-in user runs their own scan loop, so
+three signed-in users means three scans every ~750 ms. With it, the Rust
+service in `backend-rust/` runs **one** scan loop for everyone:
+
+1. Each API worker still opens its own Chrome, signs in, captures the token and
+   resolves the appointment context, exactly as before.
+2. The worker then registers its session (token, cookies, proxy, context, date
+   rules) with the hunter through the worker pool instead of scanning itself.
+3. The hunter scans `getFirstAvailableMonth` + `getSlotDates`, taking turns on
+   whose token makes the request. A user whose token gets a 401 is skipped
+   and asked to sign in again; scanning continues with the others.
+4. When dates appear, every registered user whose date window matches gets
+   their own `getSlotTime` lookup with **their** token, claims a slot no other
+   user is submitting, and is booked in parallel.
+5. The final request goes back to that user's worker (`HUNTER_SUBMIT_VIA=worker`,
+   default), which sends it from its signed-in browser page with the existing
+   `submitAndVerify`. With `HUNTER_SUBMIT_VIA=direct` Rust submits it with the
+   user's token. Either way the final request is sent once and never replayed;
+   409 tries another unclaimed slot, and an unclear outcome pauses that user
+   for manual verification.
+6. The one-hour window and hourly sign-in are unchanged: the worker leaves the
+   hunter when its window ends and registers again after the next sign-in.
+
+If the hunter cannot be reached, the worker logs `SHARED_HUNTER_UNAVAILABLE`
+and scans on its own until its next sign-in.
+
+| Variable (Node) | Default | Purpose |
+| --- | --- | --- |
+| `VISA_SHARED_HUNTER` | off | `1` hands signed-in sessions to the shared hunter |
+| `HUNTER_URL` | `http://127.0.0.1:3101` | Rust hunter address |
+| `HUNTER_SHARED_SECRET` | none | Must match the Rust service; protects both directions |
+| `HUNTER_WORKER_BOOKING_TIMEOUT_MS` | 110000 | How long the pool waits for a worker's booking outcome |
+
+| Variable (Rust) | Default | Purpose |
+| --- | --- | --- |
+| `HOST` / `PORT` | `127.0.0.1` / `3101` | Bind address |
+| `HUNTER_SHARED_SECRET` | none | Required; requests without it are refused |
+| `HUNTER_CALLBACK_URL` | none | Node route, e.g. `http://127.0.0.1:3001/api/internal/hunter-events` |
+| `HUNTER_SUBMIT_VIA` | `worker` | `worker` or `direct` |
+| `HUNTER_DRY_RUN` | off | `1` finds dates and slots and builds payloads but never submits |
+| `HUNTER_BOOKING_TIMEOUT_MS` | 120000 | Wait for a worker's booking reply before pausing for manual check |
+
+The Rust hunter also honours `VISA_FIRST_MONTH_POLL_MS`, `VISA_SCAN_JITTER_MS`,
+`VISA_SCAN_TIMEOUT_MS`, `VISA_HEARTBEAT_MS`, `VISA_API_MAX_MONTHS`,
+`VISA_DATE_LOOKUP_CONCURRENCY`, `VISA_SLOT_LOOKUP_CONCURRENCY` and
+`VISA_CONFLICT_FALLBACK_LIMIT` with the same meaning and defaults as above.
+
+Hunter events seen in worker statuses: `HUNTING_SHARED`, `BOOKING_SUBMITTED`
+(`SUBMITTING_BOOKING`), `SLOT_CONFLICT`, `DRY_RUN_BOOKING`,
+`SHARED_BOOKING_FAILED`, `AVAILABILITY_SCAN_HEARTBEAT` (prefixed `shared`).
 
 ## Faster sign-in
 
