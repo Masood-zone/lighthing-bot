@@ -6,7 +6,7 @@ Two things live here:
    Node backend. Node keeps the browsers, sign-in and admin API; every
    signed-in user's session is registered here, and one scan loop looks for
    dates for all of them and books each matching user with their own
-   credentials. See "Shared hunter (Rust)" in `../backend/API_FLOW.md`.
+   credentials. See "Shared hunter (Rust)" in `../docs/backend/api-flow.md`.
 2. A scaffold of the Node admin API routes for benchmarking (`src/routes/`).
    Apart from `/api/health` these still return `501 Not Implemented`.
 

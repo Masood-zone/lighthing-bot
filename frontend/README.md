@@ -6,7 +6,6 @@ This package contains the React + Vite control plane for LightningBot. It is the
 
 - The operator-facing UI for sessions, status, and configuration.
 - A frontend-only Vite app that talks to the backend API.
-- Shared component and state code for the desktop shell and web development workflow.
 
 ## Scripts
 
@@ -18,4 +17,4 @@ This package contains the React + Vite control plane for LightningBot. It is the
 ## Notes
 
 - This package does not start the worker itself.
-- In the desktop app, the backend is started automatically from `../backend` when the Electron shell launches.
+- Start the backend separately (`start-app.cmd` at the repo root).

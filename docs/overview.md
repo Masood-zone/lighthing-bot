@@ -10,13 +10,12 @@ The system is designed for administrators who manage multiple visa applicants an
 
 ## Architecture
 
-The application consists of three main components:
+The application consists of two main components:
 
 | Component | Technology | Purpose |
 |-----------|-----------|---------|
 | **Backend** | Node.js + Express | REST API, worker orchestration, data persistence |
 | **Frontend** | React 19 + Vite + TypeScript | Admin dashboard web interface |
-| **Desktop App** | Electron | Standalone desktop version (wraps both backend + frontend) |
 
 ### How It Works (High-Level Flow)
 
@@ -222,7 +221,7 @@ After verified manual sign-in, the same worker joins the end of the FIFO queue w
 
 No public status enum, endpoint, or credential payload was added. The backend reports hourly sign-in waiting as `RUNNING` with the message “Hunting paused after one hour. Complete CAPTCHA and press Sign In to continue”; admission waiting is `QUEUED`. Stop, browser closure, worker exit, and shutdown clean up waiting/queued workers. API workers receive a cooperative Stop message to close Chrome before a bounded forced-termination fallback on Windows.
 
-This change is backend-only: web and desktop frontend files are untouched. Status messages remain available through the existing session/user APIs. Run backend verification with `pnpm test` and `pnpm run build`. The controlled browser tests require installed Google Chrome and intercept portal requests with synthetic fixtures; they do not sign in or book on the live visa service.
+This change is backend-only: frontend files are untouched. Status messages remain available through the existing session/user APIs. Run backend verification with `pnpm test` and `pnpm run build`. The controlled browser tests require installed Google Chrome and intercept portal requests with synthetic fixtures; they do not sign in or book on the live visa service.
 
 ### Session visibility and API initialization diagnostics
 
@@ -327,34 +326,6 @@ Proxies are tested before use (TCP connectivity + HTTP CONNECT tunnel to the tar
 
 ---
 
-## Desktop Application (Electron)
-
-The desktop app is an Electron wrapper that bundles both the backend server and the frontend into a single standalone application.
-
-### Features
-- **Embedded backend** — Runs the Express server + worker pool inside the Electron main process
-- **Bundled frontend** — Serves the React admin dashboard
-- **Auto-updater** — Supports automatic updates via `electron-updater`
-- **Cross-platform builds** — Can be built for Windows, macOS, and Linux
-
-### Building
-
-```bash
-# Install dependencies
-npm run backend:prepare
-
-# Build for Windows
-npm run build:win
-
-# Build for macOS
-npm run build:mac
-
-# Build for Linux
-npm run build:linux
-```
-
----
-
 ## Security Considerations
 
 - Admin passwords are hashed using scrypt (password-based key derivation)
@@ -386,13 +357,6 @@ pnpm build    # Produces static files in dist/
 # Serve dist/ with any static file server or deploy to Vercel/Netlify
 ```
 
-### Desktop App
-
-```bash
-cd desktop-app
-npm run build:win   # or build:mac / build:linux
-```
-
 ---
 
 ## Summary
@@ -404,8 +368,7 @@ LightingBot is a full-stack visa appointment automation system that:
 3. Supports concurrent booking sessions with configurable worker limits
 4. Includes proxy support for IP rotation and anti-detection
 5. Sends email notifications when appointments are booked
-6. Offers both web-based and standalone desktop deployment options
-7. Stores all data locally with encrypted credentials
+6. Stores all data locally with encrypted credentials
 
 ### Login-page HTTP 403 recovery
 
