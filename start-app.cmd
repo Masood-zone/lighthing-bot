@@ -56,6 +56,10 @@ if errorlevel 1 goto :fail
 call :ensure_pnpm
 if errorlevel 1 goto :fail
 
+REM Hunter and .env checks only warn; they never stop the script.
+call :check_hunter
+call :check_env
+
 echo Installing backend dependencies...
 call pnpm -v
 if errorlevel 1 goto :fail
@@ -64,8 +68,8 @@ call pnpm install
 if errorlevel 1 goto :fail
 
 echo.
-echo Starting backend (Ctrl+C to stop)...
-call pnpm dev
+echo Starting Rust hunter + Node backend (Ctrl+C to stop both)...
+call pnpm start:all
 set "APP_EXIT_CODE=%ERRORLEVEL%"
 
 popd >nul 2>nul
@@ -238,5 +242,94 @@ if errorlevel 1 (
 
 for /f "delims=" %%V in ('pnpm -v 2^>nul') do set "PNPM_VER=%%V"
 echo pnpm installed: !PNPM_VER!
+echo.
+exit /b 0
+
+:check_hunter
+REM The shared hunter ships prebuilt in backend-rust\bin, so clients need no
+REM Rust toolchain. Rust is only needed to rebuild it (pnpm build:hunter).
+echo Checking shared hunter...
+set "HUNTER_EXE=%BACKEND_DIR%\..\backend-rust\bin\lightning-bot-api.exe"
+for %%I in ("%HUNTER_EXE%") do set "HUNTER_EXE=%%~fI"
+if exist "%HUNTER_EXE%" (
+  echo Prebuilt hunter found:
+  echo   %HUNTER_EXE%
+  echo.
+  exit /b 0
+)
+
+where cargo >nul 2>nul
+if errorlevel 1 if exist "%USERPROFILE%\.cargo\bin\cargo.exe" set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
+where cargo >nul 2>nul
+if not errorlevel 1 (
+  echo Prebuilt hunter not found; Rust is installed, so it will be built from
+  echo source on start. The first build can take several minutes.
+  echo Run "pnpm build:hunter" in backend to create the prebuilt binary.
+  echo.
+  exit /b 0
+)
+
+echo WARNING: The shared hunter is not available:
+echo          %HUNTER_EXE% is missing.
+echo          The Node backend will run on its own (users hunt individually).
+echo          Run pull-main.cmd to get the latest version, which includes it.
+echo.
+exit /b 0
+
+:check_env
+echo Checking .env files...
+set "RUST_DIR=%BACKEND_DIR%\..\backend-rust"
+for %%I in ("%RUST_DIR%") do set "RUST_DIR=%%~fI"
+set "NODE_ENV_FILE=%BACKEND_DIR%\.env"
+set "RUST_ENV_FILE=%RUST_DIR%\.env"
+set "ENV_WARNINGS=0"
+set "NODE_SECRET="
+set "RUST_SECRET="
+set "NODE_SHARED_HUNTER="
+
+if not exist "%NODE_ENV_FILE%" (
+  echo WARNING: backend\.env is missing:
+  echo          %NODE_ENV_FILE%
+  set "ENV_WARNINGS=1"
+) else (
+  for /f "usebackq tokens=1,* delims==" %%A in ("%NODE_ENV_FILE%") do (
+    if /i "%%A"=="HUNTER_SHARED_SECRET" set "NODE_SECRET=%%B"
+    if /i "%%A"=="VISA_SHARED_HUNTER" set "NODE_SHARED_HUNTER=%%B"
+  )
+)
+
+if not exist "%RUST_ENV_FILE%" (
+  echo WARNING: backend-rust\.env is missing:
+  echo          %RUST_ENV_FILE%
+  echo          Copy backend-rust\.env.example to backend-rust\.env and fill it in.
+  set "ENV_WARNINGS=1"
+) else (
+  for /f "usebackq tokens=1,* delims==" %%A in ("%RUST_ENV_FILE%") do (
+    if /i "%%A"=="HUNTER_SHARED_SECRET" set "RUST_SECRET=%%B"
+  )
+)
+
+if exist "%NODE_ENV_FILE%" if not defined NODE_SECRET (
+  echo WARNING: HUNTER_SHARED_SECRET is not set in backend\.env
+  set "ENV_WARNINGS=1"
+)
+if exist "%RUST_ENV_FILE%" if not defined RUST_SECRET (
+  echo WARNING: HUNTER_SHARED_SECRET is not set in backend-rust\.env
+  set "ENV_WARNINGS=1"
+)
+if defined NODE_SECRET if defined RUST_SECRET if not "!NODE_SECRET!"=="!RUST_SECRET!" (
+  echo WARNING: HUNTER_SHARED_SECRET differs between backend\.env and backend-rust\.env.
+  echo          Both files must use the same value or the hunter will refuse requests.
+  set "ENV_WARNINGS=1"
+)
+if exist "%NODE_ENV_FILE%" if not "!NODE_SHARED_HUNTER!"=="1" (
+  echo WARNING: VISA_SHARED_HUNTER=1 is not set in backend\.env, so the
+  echo          Node backend will not use the shared hunter.
+  set "ENV_WARNINGS=1"
+)
+
+if "%ENV_WARNINGS%"=="0" echo .env files look consistent.
+set "NODE_SECRET="
+set "RUST_SECRET="
 echo.
 exit /b 0

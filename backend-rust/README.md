@@ -34,10 +34,39 @@ Events and booking requests are POSTed to `HUNTER_CALLBACK_URL`.
 ```bash
 cargo test            # unit tests + mock-portal integration tests (tests/hunter.rs)
 cp .env.example .env  # set HUNTER_SHARED_SECRET and HUNTER_CALLBACK_URL
-cargo run --release
 ```
 
-Then run the Node backend with `VISA_SHARED_HUNTER=1` and the same
+Start the hunter and the Node backend together:
+
+```bash
+cd backend
+pnpm start:all
+```
+
+(Windows: double-click `start-app.cmd`.)
+
+`start:all` starts the prebuilt `bin/lightning-bot-api.exe` (falling back to
+`cargo run --release` when there is no binary and Rust is installed), waits
+for `/api/health`, then starts the Node backend. Output is prefixed
+`[rust]` / `[node]` and Ctrl+C stops both. If the hunter cannot start, Node
+runs on its own. `HUNTER_FROM_SOURCE=1` forces `cargo run`.
+
+### Shipping the hunter to clients
+
+Clients do not need Rust. After changing anything in `src/`, rebuild the
+binary on a machine with Rust and commit it:
+
+```bash
+cd backend
+pnpm build:hunter   # cargo build --release, copies to backend-rust/bin/
+git add ../backend-rust/bin/lightning-bot-api.exe
+```
+
+Clients get it with `pull-main.cmd`. On Windows the C runtime is linked
+statically (`.cargo/config.toml`), so the exe needs no VC++ redistributable.
+Building needs Rust and the Microsoft C++ Build Tools ("Desktop development
+with C++"); running the exe needs neither.
+The Node backend needs `VISA_SHARED_HUNTER=1` and the same
 `HUNTER_SHARED_SECRET` (and `HUNTER_URL` if the hunter is not on
 `http://127.0.0.1:3101`).
 

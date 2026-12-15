@@ -167,6 +167,22 @@ service in `backend-rust/` runs **one** scan loop for everyone:
 If the hunter cannot be reached, the worker logs `SHARED_HUNTER_UNAVAILABLE`
 and scans on its own until its next sign-in.
 
+Start both services with one command:
+
+```bash
+cd backend
+pnpm start:all
+```
+
+(Windows: double-click `start-app.cmd`.)
+
+It starts the prebuilt Rust hunter (`backend-rust/bin/lightning-bot-api.exe`,
+made by `pnpm build:hunter`; clients need no Rust), waits for its
+`/api/health`, then starts Node. Without the binary it builds from source with
+`cargo` if Rust is installed. Output is prefixed `[rust]` / `[node]`; Ctrl+C
+stops both, and if either exits the other is stopped. If the hunter cannot
+start, Node runs alone. See `backend-rust/README.md` for shipping the binary.
+
 | Variable (Node) | Default | Purpose |
 | --- | --- | --- |
 | `VISA_SHARED_HUNTER` | off | `1` hands signed-in sessions to the shared hunter |

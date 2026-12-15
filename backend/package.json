@@ -8,6 +8,8 @@
     "render-build": "corepack enable && pnpm install --frozen-lockfile && pnpm run build",
     "start": "node src/server.js",
     "dev": "node src/server.js",
+    "start:all": "node scripts/start-all.js",
+    "build:hunter": "node scripts/build-hunter.js",
     "start:worker": "node main/index.js",
     "demo:desktop-notification": "node scripts/demo-desktop-notification.js",
     "test": "node --test tests/*.test.js"
