@@ -1,134 +1,90 @@
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 
-import type { BotUser } from "@/services/users/users.types";
-
-export type UiSessionStatus = "idle" | "queued" | "stopped";
-
-export type UiSession = {
-  id: string;
-  user: BotUser;
-  status: UiSessionStatus;
-  lastEvent?: string;
-  lastResponse?: unknown;
-};
-
+// This store only remembers UI choices: the selected user and which sessions
+// the admin is tracking on the bookings page. Session status always comes from
+// the backend (GET /users), never from here, so it cannot go stale.
 type BookingSessionStore = {
   selectedUserId?: string;
-  sessions: UiSession[];
+  trackedIds: string[];
+  // Sessions whose stop succeeded while a worker was still running, mapped to
+  // the timer that ends the "Stopping" grace period. Not persisted.
+  stoppingTimers: Record<string, number>;
   setSelectedUserId: (selectedUserId?: string) => void;
-  addOrUpdateSession: (
-    sessionId: string,
-    updater: (prev: UiSession) => UiSession,
-    fallbackUser?: BotUser,
-  ) => void;
-  removeSession: (sessionId: string) => void;
-  reconcileUsers: (users: BotUser[]) => void;
+  track: (sessionId: string) => void;
+  untrack: (sessionId: string) => void;
+  markStopping: (sessionId: string, graceMs: number) => void;
+  clearStopping: (sessionId: string) => void;
 };
 
-function getActiveUserLastEvent(user: BotUser) {
-  if (user.queue.startedAt) {
-    return `Running since ${new Date(user.queue.startedAt).toLocaleTimeString()}`;
-  }
-
-  if (user.queue.enqueuedAt) {
-    return `Queued since ${new Date(user.queue.enqueuedAt).toLocaleTimeString()}`;
-  }
-
-  return user.lastMessage || `Active (${user.status})`;
-}
+type PersistedV0 = {
+  selectedUserId?: string;
+  sessions?: { id: string }[];
+};
 
 export const useBookingSessionStore = create<BookingSessionStore>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       selectedUserId: undefined,
-      sessions: [],
+      trackedIds: [],
+      stoppingTimers: {},
       setSelectedUserId: (selectedUserId) => set({ selectedUserId }),
-      addOrUpdateSession: (sessionId, updater, fallbackUser) => {
-        set((state) => {
-          const existingIndex = state.sessions.findIndex(
-            (session) => session.id === sessionId,
-          );
-
-          if (existingIndex >= 0) {
-            const sessions = [...state.sessions];
-            sessions[existingIndex] = updater(sessions[existingIndex]);
-            return { sessions };
-          }
-
-          if (!fallbackUser) return { sessions: state.sessions };
-
-          const created: UiSession = {
-            id: sessionId,
-            user: fallbackUser,
-            status: "idle",
-          };
-
-          return { sessions: [...state.sessions, updater(created)] };
-        });
-      },
-      removeSession: (sessionId) => {
+      track: (sessionId) =>
+        set((state) =>
+          state.trackedIds.includes(sessionId)
+            ? state
+            : { trackedIds: [...state.trackedIds, sessionId] },
+        ),
+      untrack: (sessionId) =>
         set((state) => ({
-          selectedUserId:
-            state.selectedUserId === sessionId
-              ? undefined
-              : state.selectedUserId,
-          sessions: state.sessions.filter((session) => session.id !== sessionId),
+          trackedIds: state.trackedIds.filter((id) => id !== sessionId),
+        })),
+      markStopping: (sessionId, graceMs) => {
+        get().clearStopping(sessionId);
+        const timer = window.setTimeout(() => {
+          // Only clear if no newer stop replaced this one.
+          if (get().stoppingTimers[sessionId] === timer) {
+            get().clearStopping(sessionId);
+          }
+        }, graceMs);
+        set((state) => ({
+          stoppingTimers: { ...state.stoppingTimers, [sessionId]: timer },
         }));
       },
-      reconcileUsers: (users) => {
+      clearStopping: (sessionId) => {
+        const timer = get().stoppingTimers[sessionId];
+        if (timer === undefined) return;
+        window.clearTimeout(timer);
         set((state) => {
-          const usersById = new Map(users.map((user) => [user.id, user]));
-          const sessionById = new Map<string, UiSession>();
-
-          for (const session of state.sessions) {
-            const user = usersById.get(session.id);
-            if (!user) continue;
-
-            const active = user.status === "QUEUED" || user.status === "RUNNING";
-            sessionById.set(session.id, {
-              ...session,
-              user,
-              ...(active
-                ? {
-                    status: "queued",
-                    lastEvent:
-                      session.status === "queued" && session.lastEvent
-                        ? session.lastEvent
-                        : getActiveUserLastEvent(user),
-                  }
-                : {}),
-            });
-          }
-
-          for (const user of users) {
-            const active = user.status === "QUEUED" || user.status === "RUNNING";
-            if (!active || sessionById.has(user.id)) continue;
-
-            sessionById.set(user.id, {
-              id: user.id,
-              user,
-              status: "queued",
-              lastEvent: getActiveUserLastEvent(user),
-            });
-          }
-
-          return {
-            selectedUserId: usersById.has(state.selectedUserId || "")
-              ? state.selectedUserId
-              : undefined,
-            sessions: Array.from(sessionById.values()),
-          };
+          const next = { ...state.stoppingTimers };
+          delete next[sessionId];
+          return { stoppingTimers: next };
         });
       },
     }),
     {
       name: "booking-session-store",
+      version: 1,
       storage: createJSONStorage(() => localStorage),
       partialize: (state) => ({
         selectedUserId: state.selectedUserId,
-        sessions: state.sessions,
+        trackedIds: state.trackedIds,
       }),
+      // v0 persisted whole session objects, including a client-side status
+      // that could disagree with the backend. Keep only the ids.
+      migrate: (persisted, version) => {
+        if (version === 0) {
+          const old = (persisted ?? {}) as PersistedV0;
+          return {
+            selectedUserId: old.selectedUserId,
+            trackedIds: (old.sessions ?? []).map((s) => s.id),
+          };
+        }
+        return persisted as Pick<
+          BookingSessionStore,
+          "selectedUserId" | "trackedIds"
+        >;
+      },
     },
   ),
 );

@@ -2,6 +2,7 @@ import {
   useMutation,
   useQuery,
   useQueryClient,
+  type UseQueryOptions,
   type UseQueryResult,
 } from "@tanstack/react-query";
 
@@ -9,10 +10,23 @@ import { usersKeys } from "./users.keys";
 import * as api from "./users.api";
 import type { BotUser, CreateUserInput, UpdateUserInput } from "./users.types";
 
-export function useUsersQuery(): UseQueryResult<BotUser[], unknown> {
+type UsersQueryOptions = Pick<
+  UseQueryOptions<
+    BotUser[],
+    unknown,
+    BotUser[],
+    ReturnType<typeof usersKeys.list>
+  >,
+  "refetchInterval"
+>;
+
+export function useUsersQuery(
+  options: UsersQueryOptions = {},
+): UseQueryResult<BotUser[], unknown> {
   return useQuery({
     queryKey: usersKeys.list(),
     queryFn: api.listUsers,
+    ...options,
   });
 }
 
